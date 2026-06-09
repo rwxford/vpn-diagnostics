@@ -1,0 +1,11 @@
+[project]
+name = "vpndiag"
+version = "1.0.0"
+description = "macOS VPN connectivity diagnostics tool"
+requires-python = ">=3.10"
+
+[project.scripts]
+vpndiag = "vpndiag.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
