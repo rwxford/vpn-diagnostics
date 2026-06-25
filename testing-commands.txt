@@ -1,0 +1,39 @@
+# vpndiag - Testing Commands
+# ===========================
+
+# 1. Clone the repo
+git clone https://github.com/rwxford/vpn-diagnostics.git
+cd vpn-diagnostics
+
+# 2. Run full diagnostics (Markdown to terminal)
+python3 -m vpndiag.cli
+
+# 3. Save reports (JSON + Markdown) to a folder
+python3 -m vpndiag.cli --format both --output ./reports --workaround
+
+# 4. Run specific check categories
+python3 -m vpndiag.cli --check endpoint    # SentinelOne detection
+python3 -m vpndiag.cli --check vpn         # VPN port reachability
+python3 -m vpndiag.cli --check firewall    # Firewall rules
+python3 -m vpndiag.cli --check network     # WiFi, DNS, captive portal
+
+# 5. JSON output for piping/parsing
+python3 -m vpndiag.cli --format json | python3 -m json.tool
+
+# 6. Verbose + unsanitized (full IPs/MACs for personal debugging)
+python3 -m vpndiag.cli --verbose --no-sanitize
+
+# 7. Run the test suite
+python3 -m pytest tests/ -v
+
+# ===========================
+# Scenario Comparison
+# ===========================
+# Run on public WiFi BEFORE VPN connects:
+python3 -m vpndiag.cli --format both --output ./reports --no-sanitize
+
+# Then do the hotspot workaround, get VPN connected,
+# switch back to public WiFi, and run again:
+python3 -m vpndiag.cli --format both --output ./reports --no-sanitize
+
+# Compare the two timestamped reports in ./reports/

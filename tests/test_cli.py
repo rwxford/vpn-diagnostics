@@ -56,12 +56,12 @@ def _stub_checks_with_failure() -> list[CheckResult]:
 class TestArgumentParsing:
     """CLI argument flags are parsed correctly."""
 
-    def test_default_format_is_markdown(self):
+    def test_default_format_is_terminal_only(self):
         from vpndiag.cli import build_parser
 
         parser = build_parser()
         args = parser.parse_args([])
-        assert args.format == "markdown"
+        assert args.format is None
 
     def test_format_markdown(self):
         from vpndiag.cli import build_parser
