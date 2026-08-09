@@ -34,6 +34,7 @@ try:
         print_verdict,
         print_failures,
         print_recommendations,
+        print_playbook,
         print_detail,
     )
 except ImportError:
@@ -51,6 +52,9 @@ except ImportError:
         pass
 
     def print_recommendations(recommendations: object) -> None:  # type: ignore[misc]
+        pass
+
+    def print_playbook(playbook: object) -> None:  # type: ignore[misc]
         pass
 
     def print_detail(check: object) -> None:  # type: ignore[misc]
@@ -387,9 +391,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif not args.quiet:
         print_failures(all_checks, show_all=args.show_all)
 
-    # 6. Recommendations (skip if --quiet).
-    if not args.quiet and analysis.recommendations:
-        print_recommendations(analysis.recommendations)
+    # 6. Troubleshooting playbook (skip if --quiet).
+    if not args.quiet:
+        if analysis.playbook:
+            print_playbook(analysis.playbook)
+        elif analysis.recommendations:
+            print_recommendations(analysis.recommendations)
 
     # 7. Build the diagnostic report.
     report = _build_report(

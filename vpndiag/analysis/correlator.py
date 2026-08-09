@@ -1,7 +1,16 @@
 """Interference analysis engine.
 
 Cross-references diagnostic check results to detect patterns of VPN
-connectivity interference and produces targeted recommendations.
+connectivity interference and produces targeted, evidence-backed
+recommendations plus a structured troubleshooting playbook.
+
+The check modules emit results under stable names (e.g.
+``sentinelone_network_extension``, ``vpn_port_udp_500``,
+``http_connectivity``). Earlier revisions of this module matched on a
+different, ad-hoc set of names, so the real code path never fired. The
+signal extractor below recognises the *actual* emitted names (and the
+legacy short names used in older fixtures) via a single, tolerant pass so
+both the live CLI and existing tests agree.
 """
 
 from __future__ import annotations
@@ -10,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from vpndiag.reporting.models import CheckResult, CheckStatus
+from vpndiag.workarounds.troubleshooting import build_playbook
 
 
 @dataclass
@@ -21,6 +31,7 @@ class AnalysisResult:
     interfering_component: str | None = None
     evidence: list[str] = field(default_factory=list)
     recommendations: list[str] = field(default_factory=list)
+    playbook: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serialisable dictionary."""
@@ -31,242 +42,273 @@ class AnalysisResult:
             "interfering_component": self.interfering_component,
             "evidence": list(self.evidence),
             "recommendations": list(self.recommendations),
+            "playbook": list(self.playbook),
         }
 
 
-# Recommendation strings kept as constants to avoid duplication.
-_REC_SENTINELONE_WHITELIST = (
-    "Request IT to whitelist SurfShark VPN in SentinelOne"
-    " network extension policy"
-)
-_REC_PORT_BLOCK = (
-    "Network may be blocking VPN protocols."
-    " Try TCP/443 (OpenVPN over SSL)"
-)
-_REC_CAPTIVE_PORTAL = (
-    "Complete captive portal authentication before connecting VPN"
-)
-_REC_HOTSPOT_WORKAROUND = (
-    "Workaround: Connect VPN via phone hotspot,"
-    " then switch to public WiFi"
-)
+# ---------------------------------------------------------------------------
+# Signal extraction
+# ---------------------------------------------------------------------------
 
 
-def _find_check(checks: list[CheckResult], prefix: str) -> CheckResult | None:
-    """Return the first check whose name starts with *prefix*, or ``None``."""
-
-    for check in checks:
-        if check.name.lower().startswith(prefix.lower()):
-            return check
-    return None
+def _status(check: CheckResult | None) -> CheckStatus | None:
+    return check.status if check is not None else None
 
 
-def _check_passed(check: CheckResult | None) -> bool:
-    return check is not None and check.status == CheckStatus.PASS
+def _extract_signals(checks: list[CheckResult]) -> dict[str, Any]:
+    """Reduce raw check results to the booleans the rules operate on.
+
+    Recognises the real emitted check names as well as the shorter legacy
+    names (``connectivity``, ``vpn_ports``, ``sentinelone``,
+    ``endpoint_protection``) used by older fixtures.
+    """
+
+    by_name = {c.name: c for c in checks}
+
+    def any_status(pred) -> bool:
+        return any(pred(c) for c in checks)
+
+    def name_is(*names):
+        return [by_name[n] for n in names if n in by_name]
+
+    # -- internet / connectivity -------------------------------------------
+    internet_ok = (
+        _status(by_name.get("connectivity")) == CheckStatus.PASS
+        or _status(by_name.get("http_connectivity")) == CheckStatus.PASS
+        or _status(by_name.get("gateway_ping")) == CheckStatus.PASS
+        or any_status(
+            lambda c: c.name.startswith("dns_resolve_")
+            and c.status == CheckStatus.PASS
+        )
+    )
+
+    # -- VPN port blocking --------------------------------------------------
+    port_checks = [
+        c for c in checks if c.name == "vpn_ports" or c.name.startswith("vpn_port_")
+    ]
+    blocked = [c for c in port_checks if c.status == CheckStatus.FAIL]
+    vpn_ports_blocked = bool(blocked)
+    blocked_ports = sorted(
+        {
+            str(c.details.get("label") or c.details.get("port") or c.name)
+            for c in blocked
+        }
+    )
+
+    # -- generic endpoint protection ---------------------------------------
+    endpoint_vendors: list[str] = []
+    ep_processes = by_name.get("endpoint_processes")
+    if ep_processes is not None and ep_processes.status in (
+        CheckStatus.WARN,
+        CheckStatus.FAIL,
+    ):
+        detected = ep_processes.details.get("detected") or {}
+        if isinstance(detected, dict):
+            endpoint_vendors = sorted(detected.keys())
+
+    # -- SentinelOne --------------------------------------------------------
+    # Presence is a *positive* signal only: the real checks emit WARN to mean
+    # "SentinelOne not found", so detection must never key off WARN of a
+    # sentinelone_* check. The network extension being WARN is the one
+    # exception — that WARN means the extension is *active*.
+    s1_ne = by_name.get("sentinelone_network_extension")
+    s1_ne_active = _status(s1_ne) == CheckStatus.WARN or any_status(
+        lambda c: bool(c.details.get("network_extension"))
+    )
+    sentinelone_detected = (
+        s1_ne_active
+        or _status(by_name.get("sentinelone_process")) == CheckStatus.PASS
+        or _status(by_name.get("sentinelone_installed")) == CheckStatus.PASS
+        or _status(by_name.get("sentinelone")) in (CheckStatus.FAIL, CheckStatus.WARN)
+        or "SentinelOne" in endpoint_vendors
+    )
+
+    endpoint_active = (
+        (ep_processes is not None and ep_processes.status in (CheckStatus.WARN, CheckStatus.FAIL))
+        or _status(by_name.get("endpoint_protection")) in (CheckStatus.WARN, CheckStatus.FAIL)
+        or _status(by_name.get("network_extensions")) == CheckStatus.WARN
+        or sentinelone_detected
+    )
+
+    # -- captive portal -----------------------------------------------------
+    captive_portal = (
+        _status(by_name.get("captive_portal")) in (CheckStatus.WARN, CheckStatus.FAIL)
+        or _status(by_name.get("http_connectivity")) == CheckStatus.WARN
+        or any_status(lambda c: bool(c.details.get("captive_portal")))
+    )
+
+    # -- DNS ----------------------------------------------------------------
+    dns_failed = (
+        any_status(
+            lambda c: c.name.startswith("dns_resolve_") and c.status == CheckStatus.FAIL
+        )
+        or _status(by_name.get("dns_interception")) == CheckStatus.FAIL
+        or _status(by_name.get("dns")) == CheckStatus.FAIL
+    )
+
+    # -- local firewall -----------------------------------------------------
+    firewall_blocking = (
+        _status(by_name.get("pf_rules")) == CheckStatus.FAIL
+        or _status(by_name.get("macos_firewall_blocked_apps")) == CheckStatus.FAIL
+    )
+
+    # -- VPN client / tunnel ------------------------------------------------
+    tunnel_present = _status(by_name.get("vpn_interfaces")) == CheckStatus.PASS
+    vpn_client_running = _status(by_name.get("vpn_client_running")) != CheckStatus.WARN
+    if "vpn_client_running" not in by_name:
+        vpn_client_running = True  # unknown -> don't nag
+
+    # -- WiFi / network type ------------------------------------------------
+    wifi = by_name.get("wifi_network") or by_name.get("network")
+    on_wifi = False
+    if wifi is not None:
+        if wifi.details.get("network_type") in ("wifi", "hotspot"):
+            on_wifi = True
+        if wifi.details.get("public_wifi"):
+            on_wifi = True
+        if wifi.status == CheckStatus.PASS:
+            on_wifi = True
+
+    return {
+        "internet_ok": internet_ok,
+        "vpn_ports_blocked": vpn_ports_blocked,
+        "blocked_ports": blocked_ports,
+        "sentinelone_detected": sentinelone_detected,
+        "s1_ne_active": s1_ne_active,
+        "endpoint_active": endpoint_active,
+        "endpoint_vendors": endpoint_vendors,
+        "captive_portal": captive_portal,
+        "dns_failed": dns_failed,
+        "firewall_blocking": firewall_blocking,
+        "tunnel_present": tunnel_present,
+        "vpn_client_running": vpn_client_running,
+        "on_wifi": on_wifi,
+    }
 
 
-def _check_failed(check: CheckResult | None) -> bool:
-    return check is not None and check.status == CheckStatus.FAIL
-
-
-def _check_warned(check: CheckResult | None) -> bool:
-    return check is not None and check.status == CheckStatus.WARN
-
-
-def _has_detail_flag(check: CheckResult | None, key: str) -> bool:
-    """Return ``True`` if *check* has a truthy detail value for *key*."""
-
-    if check is None:
-        return False
-    return bool(check.details.get(key))
+# ---------------------------------------------------------------------------
+# Analysis
+# ---------------------------------------------------------------------------
 
 
 def analyze_results(checks: list[CheckResult]) -> AnalysisResult:
     """Correlate *checks* to detect interference patterns.
 
-    The analysis walks through a priority-ordered set of heuristics:
+    Priority-ordered heuristics:
 
-    1. SentinelOne network extension active + VPN ports blocked + internet
-       works = HIGH confidence SentinelOne interference.
-    2. VPN ports blocked + endpoint protection active (no network extension)
-       = MEDIUM confidence, could be firewall.
-    3. VPN ports blocked + no endpoint protection = LOW confidence,
-       likely network-level block.
-    4. VPN ports open but VPN still fails = investigate DNS, captive
-       portal, or client issues.
-    5. Captive portal detected = warn that it needs resolution first.
+    1. SentinelOne network extension active + VPN ports blocked =>
+       HIGH confidence SentinelOne interference (internet-OK corroborates).
+    2. VPN ports blocked + endpoint protection (no SentinelOne) =>
+       MEDIUM confidence.
+    3. VPN ports blocked + no endpoint protection => LOW, network block.
+    4. Ports open but tunnel absent / client down => investigate DNS,
+       captive portal, firewall, or client.
     """
 
+    sig = _extract_signals(checks)
     result = AnalysisResult()
 
-    # Locate relevant checks by name prefix convention.
-    internet_check = _find_check(checks, "internet")
-    vpn_port_check = _find_check(checks, "vpn_port")
-    endpoint_check = _find_check(checks, "endpoint")
-    captive_check = _find_check(checks, "captive")
-    vpn_conn_check = _find_check(checks, "vpn_connection")
-    dns_check = _find_check(checks, "dns")
-    firewall_check = _find_check(checks, "firewall")
-
-    internet_ok = _check_passed(internet_check)
-    vpn_ports_blocked = _check_failed(vpn_port_check)
-    endpoint_active = _check_warned(endpoint_check) or _check_failed(endpoint_check)
-    sentinel_network_ext = _has_detail_flag(endpoint_check, "network_extension")
-    captive_portal = _check_warned(captive_check) or _check_failed(captive_check)
-    vpn_conn_failed = _check_failed(vpn_conn_check)
-
-    # --- Rule (e): captive portal takes precedence as an advisory. ---
-    if captive_portal:
+    # Advisory: captive portal is called out but does not by itself set a
+    # verdict.
+    if sig["captive_portal"]:
         result.evidence.append("Captive portal detected on this network")
-        result.recommendations.append(_REC_CAPTIVE_PORTAL)
 
-    # --- Rule (a): SentinelOne with network extension interference. ---
-    if sentinel_network_ext and vpn_ports_blocked and internet_ok:
+    # Rule (a): SentinelOne network extension interference.
+    if sig["s1_ne_active"] and sig["vpn_ports_blocked"]:
         result.interference_detected = True
         result.confidence = "high"
         result.interfering_component = "SentinelOne Network Extension"
-        result.evidence.append(
-            "SentinelOne network extension is active"
-        )
+        result.evidence.append("SentinelOne network extension is active")
         result.evidence.append("VPN ports are blocked")
-        result.evidence.append(
-            "General internet connectivity is working"
-        )
-        result.recommendations.append(_REC_SENTINELONE_WHITELIST)
-        result.recommendations.append(_REC_HOTSPOT_WORKAROUND)
-        return result
+        if sig["internet_ok"]:
+            result.evidence.append("General internet connectivity is working")
 
-    # --- Rule (b): endpoint protection without network extension. ---
-    if vpn_ports_blocked and endpoint_active and not sentinel_network_ext:
+    # Rule (a'): SentinelOne present (agent/process) + ports blocked + net OK.
+    elif sig["sentinelone_detected"] and sig["vpn_ports_blocked"] and sig["internet_ok"]:
+        result.interference_detected = True
+        result.confidence = "high"
+        result.interfering_component = "SentinelOne"
+        result.evidence.append("SentinelOne agent detected")
+        result.evidence.append("VPN ports are blocked")
+        result.evidence.append("General internet connectivity is working")
+
+    # Rule (b): endpoint protection without SentinelOne.
+    elif sig["vpn_ports_blocked"] and sig["endpoint_active"] and not sig["sentinelone_detected"]:
         result.interference_detected = True
         result.confidence = "medium"
         result.interfering_component = "Endpoint protection or local firewall"
-        result.evidence.append(
-            "Endpoint protection software is active"
-        )
+        result.evidence.append("Endpoint protection software is active")
         result.evidence.append("VPN ports are blocked")
-        if internet_ok:
-            result.evidence.append(
-                "General internet connectivity is working"
-            )
-        result.recommendations.append(_REC_PORT_BLOCK)
-        result.recommendations.append(_REC_HOTSPOT_WORKAROUND)
-        return result
+        if sig["internet_ok"]:
+            result.evidence.append("General internet connectivity is working")
 
-    # --- Rule (c): ports blocked, no endpoint protection. ---
-    if vpn_ports_blocked and not endpoint_active:
+    # Rule (c): ports blocked, no endpoint protection.
+    elif sig["vpn_ports_blocked"] and not sig["endpoint_active"]:
         result.interference_detected = True
         result.confidence = "low"
         result.interfering_component = "Network-level port blocking"
-        result.evidence.append(
-            "VPN ports are blocked"
-        )
-        result.evidence.append(
-            "No endpoint protection software detected"
-        )
-        result.recommendations.append(_REC_PORT_BLOCK)
-        result.recommendations.append(_REC_HOTSPOT_WORKAROUND)
-        return result
+        result.evidence.append("VPN ports are blocked")
+        result.evidence.append("No endpoint protection software detected")
 
-    # --- Rule (d): ports open but VPN still fails. ---
-    if not vpn_ports_blocked and vpn_conn_failed:
+    # Rule (d): ports open but something else is off.
+    else:
         result.interference_detected = False
         result.confidence = "low"
-        result.interfering_component = None
-
-        if _check_failed(dns_check):
+        if sig["dns_failed"]:
             result.evidence.append("DNS resolution is failing")
-            result.recommendations.append(
-                "Check DNS settings; try using 1.1.1.1 or 8.8.8.8"
-            )
-        if captive_portal:
-            result.evidence.append(
-                "Captive portal may be interfering with VPN handshake"
-            )
-        if _check_failed(firewall_check):
-            result.evidence.append(
-                "Local firewall rules may be dropping VPN traffic"
-            )
-
+        if sig["firewall_blocking"]:
+            result.evidence.append("Local firewall rules may be dropping VPN traffic")
         if not result.evidence:
-            result.evidence.append(
-                "VPN ports are reachable but connection still fails"
-            )
-            result.recommendations.append(
-                "Check VPN client configuration and credentials"
-            )
-        result.recommendations.append(_REC_HOTSPOT_WORKAROUND)
-        return result
+            result.evidence.append("No interference pattern detected")
 
-    # No clear interference pattern detected.
-    if not result.evidence:
-        result.evidence.append("No interference pattern detected")
-    result.recommendations.append(_REC_HOTSPOT_WORKAROUND)
+    # Build the structured playbook and derive flat recommendation titles
+    # (kept for backwards compatibility with the terminal/report renderers).
+    playbook = build_playbook(sig)
+    result.playbook = [step.to_dict() for step in playbook]
+    result.recommendations = [step.title for step in playbook]
+
     return result
 
 
-def correlate(checks: list[CheckResult]) -> dict[str, Any]:
-    """Convenience wrapper that returns a plain dict for easy consumption.
+# ---------------------------------------------------------------------------
+# Legacy dict wrapper
+# ---------------------------------------------------------------------------
 
-    Performs its own name-based lookup against check results and returns
-    a dict with the keys: ``confidence``, ``interference_detected``,
-    ``summary``, ``captive_portal``, and ``warnings``.
+
+def correlate(checks: list[CheckResult]) -> dict[str, Any]:
+    """Convenience wrapper returning a plain summary dict.
+
+    Shares the same signal extractor as :func:`analyze_results` so the two
+    can never drift apart. Returns keys: ``interference_detected``,
+    ``confidence`` (upper-case or ``"NONE"``), ``summary``,
+    ``captive_portal``, and ``warnings``.
     """
 
+    analysis = analyze_results(checks)
+    sig = _extract_signals(checks)
+
     out: dict[str, Any] = {
-        "interference_detected": False,
+        "interference_detected": analysis.interference_detected,
         "confidence": "NONE",
         "summary": "",
-        "captive_portal": False,
+        "captive_portal": bool(sig["captive_portal"]),
         "warnings": [],
     }
 
-    by_name: dict[str, CheckResult] = {c.name: c for c in checks}
+    if sig["captive_portal"]:
+        out["warnings"].append("Captive portal detected on this network")
 
-    # Captive-portal flag: any check that carries the detail flag or whose
-    # name contains "captive" and has a non-PASS status.
-    for check in checks:
-        if check.details.get("captive_portal"):
-            out["captive_portal"] = True
-            out["warnings"].append(
-                "Captive portal detected on this network"
-            )
-            break
-
-    connectivity = by_name.get("connectivity")
-    internet_ok = connectivity is not None and connectivity.status == CheckStatus.PASS
-
-    vpn_ports = by_name.get("vpn_ports")
-    ports_blocked = vpn_ports is not None and vpn_ports.status == CheckStatus.FAIL
-
-    sentinelone = by_name.get("sentinelone")
-    s1_active = sentinelone is not None and sentinelone.status in (
-        CheckStatus.FAIL,
-        CheckStatus.WARN,
-    )
-
-    endpoint = by_name.get("endpoint_protection")
-    ep_active = endpoint is not None and endpoint.status in (
-        CheckStatus.FAIL,
-        CheckStatus.WARN,
-    )
-
-    if s1_active and ports_blocked and internet_ok:
-        out["interference_detected"] = True
-        out["confidence"] = "HIGH"
-        out["summary"] = (
-            "SentinelOne is likely interfering with VPN connectivity"
-        )
-    elif ports_blocked and ep_active:
-        out["interference_detected"] = True
-        out["confidence"] = "MEDIUM"
-        out["summary"] = (
-            "Endpoint protection may be interfering with VPN"
-        )
-    elif ports_blocked:
-        out["interference_detected"] = True
-        out["confidence"] = "LOW"
-        out["summary"] = "VPN ports are blocked but cause is unclear"
+    if analysis.interference_detected:
+        out["confidence"] = analysis.confidence.upper()
+        component = (analysis.interfering_component or "").lower()
+        if "sentinel" in component:
+            out["summary"] = "SentinelOne is likely interfering with VPN connectivity"
+        elif "endpoint" in component:
+            out["summary"] = "Endpoint protection may be interfering with VPN"
+        elif "network" in component:
+            out["summary"] = "VPN ports are blocked but cause is unclear"
+        else:
+            out["summary"] = "VPN interference detected"
     else:
         out["summary"] = "No clear interference pattern detected"
 

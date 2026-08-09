@@ -8,6 +8,11 @@ setup(
     description="macOS VPN connectivity diagnostics tool",
     packages=find_packages(),
     python_requires=">=3.10",
+    install_requires=[],
+    extras_require={
+        "enhanced": ["rich>=13.0"],
+        "dev": ["pytest>=7.0"],
+    },
     entry_points={
         "console_scripts": [
             "vpndiag=vpndiag.cli:main",
