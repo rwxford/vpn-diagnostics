@@ -21,6 +21,53 @@ _IS_MACOS = platform.system() == "Darwin"
 # ---------------------------------------------------------------------------
 
 
+_HOTSPOT_SSID_HINTS = (
+    "iphone",
+    "android",
+    "hotspot",
+    "’s iphone",
+    "'s iphone",
+)
+
+
+def _classify_ssid(ssid: str) -> str:
+    """Best-effort network type from an SSID ("hotspot" or "wifi")."""
+
+    low = ssid.lower()
+    if any(hint in low for hint in _HOTSPOT_SSID_HINTS):
+        return "hotspot"
+    return "wifi"
+
+
+def _macos_wifi_attributes() -> dict[str, Any]:
+    """Return best-effort security_type / signal_strength on macOS.
+
+    Uses ``system_profiler SPAirPortDataType``. Returns an empty dict when
+    the data is unavailable so callers can merge it unconditionally.
+    """
+
+    attrs: dict[str, Any] = {}
+    res = run_command(
+        ["system_profiler", "SPAirPortDataType"], timeout=8
+    )
+    if res.returncode != 0 or not res.stdout:
+        return attrs
+
+    # The "Current Network Information" block lists the active SSID followed
+    # by indented attributes such as "Security" and "Signal / Noise".
+    sec = re.search(r"Security:\s*(.+)", res.stdout)
+    if sec:
+        security = sec.group(1).strip()
+        attrs["security_type"] = security
+        # Open / no-password networks are the classic "public WiFi".
+        if re.search(r"\bnone\b|\bopen\b", security, re.IGNORECASE):
+            attrs["public_wifi"] = True
+    sig = re.search(r"Signal\s*/\s*Noise:\s*(-?\d+)", res.stdout)
+    if sig:
+        attrs["signal_strength"] = int(sig.group(1))
+    return attrs
+
+
 def check_wifi_network() -> list[CheckResult]:
     """Detect the current WiFi network and connection status."""
     results: list[CheckResult] = []
@@ -47,12 +94,17 @@ def check_wifi_network() -> list[CheckResult]:
                 )
                 if match:
                     ssid = match.group(1).strip()
+                    wifi_details = {
+                        "ssid": ssid,
+                        "network_type": _classify_ssid(ssid),
+                    }
+                    wifi_details.update(_macos_wifi_attributes())
                     results.append(
                         make_check(
                             "wifi_network",
                             CheckStatus.PASS,
                             f"Connected to WiFi network: {ssid}",
-                            ssid=ssid,
+                            **wifi_details,
                         )
                     )
                 else:
@@ -81,6 +133,7 @@ def check_wifi_network() -> list[CheckResult]:
                         CheckStatus.PASS,
                         f"Connected to WiFi network: {ssid}",
                         ssid=ssid,
+                        network_type=_classify_ssid(ssid),
                     )
                 )
             else:

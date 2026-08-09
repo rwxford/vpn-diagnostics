@@ -315,6 +315,47 @@ def print_recommendations(recommendations: list[str]) -> None:
         _log()
 
 
+_CONF_COLORS = {
+    "high": RED,
+    "medium": YELLOW,
+    "low": DIM,
+    "info": DIM,
+}
+
+
+def print_playbook(playbook: list[dict]) -> None:
+    """Print the structured troubleshooting playbook to stderr.
+
+    *playbook* is the list of step dicts from ``AnalysisResult.playbook``.
+    """
+
+    if not playbook:
+        return
+
+    _log(_colorize("\nTroubleshooting steps:\n", BOLD))
+
+    for idx, step in enumerate(playbook, start=1):
+        title = step.get("title", "")
+        conf = step.get("confidence", "info")
+        color = _CONF_COLORS.get(conf, DIM)
+
+        badge = ""
+        if conf and conf != "info":
+            badge = "  " + _colorize(f"[{conf.upper()}]", color, BOLD)
+
+        heading = _colorize(title, BOLD) if idx == 1 else title
+        _log(f"  {idx}. {heading}{badge}")
+
+        for s in step.get("steps", []):
+            _log(f"     - {s}")
+
+        evidence = step.get("evidence", [])
+        if evidence:
+            _log(_colorize(f"     why: {'; '.join(evidence)}", DIM))
+
+        _log()
+
+
 def print_detail(check: CheckResult) -> None:
     """Print full details for a single check in a bordered box to stderr."""
 

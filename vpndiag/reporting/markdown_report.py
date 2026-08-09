@@ -111,11 +111,32 @@ def generate_markdown_report(
     analysis = data.get("analysis", {})
     if analysis:
         for key, value in analysis.items():
+            if key == "playbook":
+                continue  # rendered in its own section below
             lines.append(f"- **{key}:** {value}")
         lines.append("")
     else:
         lines.append("No analysis data available.")
         lines.append("")
+
+    # Troubleshooting Playbook
+    playbook = analysis.get("playbook", []) if isinstance(analysis, dict) else []
+    if playbook:
+        lines.append("## Troubleshooting Playbook")
+        lines.append("")
+        for i, step in enumerate(playbook, 1):
+            title = step.get("title", "")
+            conf = step.get("confidence", "")
+            suffix = f" _(confidence: {conf})_" if conf and conf != "info" else ""
+            lines.append(f"### {i}. {title}{suffix}")
+            lines.append("")
+            for s in step.get("steps", []):
+                lines.append(f"- {s}")
+            evidence = step.get("evidence", [])
+            if evidence:
+                lines.append("")
+                lines.append(f"  _Evidence: {'; '.join(evidence)}_")
+            lines.append("")
 
     # Recommendations
     lines.append("## Recommendations")

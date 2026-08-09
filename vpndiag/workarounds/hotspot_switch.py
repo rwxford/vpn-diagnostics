@@ -87,22 +87,31 @@ def check_workaround_applicable(checks: list[CheckResult]) -> bool:
     for check in checks:
         name = check.name.lower()
 
-        # Public WiFi detection.
-        if name.startswith("internet") or name.startswith("network"):
-            if check.details.get("network_type") == "wifi":
+        # WiFi / public-network detection. The network module tags the
+        # wifi_network check with a ``network_type`` ("wifi"/"hotspot") and a
+        # best-effort ``public_wifi`` flag; fall back to "connected to WiFi"
+        # (a PASS wifi_network check) when the richer details are absent.
+        if name in ("wifi_network", "network") or name.startswith("internet"):
+            if check.details.get("network_type") in ("wifi", "hotspot"):
                 on_public_wifi = True
             if check.details.get("public_wifi"):
                 on_public_wifi = True
+            if name == "wifi_network" and check.status == CheckStatus.PASS:
+                on_public_wifi = True
 
-        # VPN port blocking.
-        if name.startswith("vpn_port") and check.status == CheckStatus.FAIL:
+        # VPN port blocking (real names look like ``vpn_port_udp_500``; the
+        # legacy aggregate name is ``vpn_ports``).
+        if (name.startswith("vpn_port") or name == "vpn_ports") and (
+            check.status == CheckStatus.FAIL
+        ):
             vpn_blocked = True
 
-        # Endpoint protection presence.
-        if name.startswith("endpoint") and check.status in (
-            CheckStatus.WARN,
-            CheckStatus.FAIL,
-        ):
+        # Endpoint protection presence (SentinelOne or any EDR).
+        if (
+            name.startswith("endpoint")
+            or name.startswith("sentinelone")
+            or name == "network_extensions"
+        ) and check.status in (CheckStatus.WARN, CheckStatus.FAIL):
             endpoint_detected = True
 
     return on_public_wifi and vpn_blocked and endpoint_detected

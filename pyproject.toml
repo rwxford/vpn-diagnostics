@@ -4,6 +4,17 @@ version = "1.0.0"
 description = "macOS VPN connectivity diagnostics tool"
 requires-python = ">=3.10"
 
+# Core runs with the standard library only, so it works on a stock macOS
+# Python. Third-party dependencies are now permitted; opt-in extras add a
+# nicer interface without making the base tool heavier.
+dependencies = []
+
+[project.optional-dependencies]
+# Enhanced, colourised terminal output.
+enhanced = ["rich>=13.0"]
+# Everything needed to run the test suite.
+dev = ["pytest>=7.0"]
+
 [project.scripts]
 vpndiag = "vpndiag.cli:main"
 
